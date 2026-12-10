@@ -394,6 +394,21 @@ class FrontController extends FrontControllerCore
             1
         );
 
+        // Strip marker-wrapped header snippets (or inject placeholder before </head> if a bot warmed
+        // the cache without rendering them) so cache HITs can inject fresh per-visitor head HTML.
+        $hitHeadPlaceholder = '<!--__FPC_HIT_HEAD__-->';
+        $hitHeadReplaced = 0;
+        $html = preg_replace(
+            '#<!--__FPC_(?:HIT|GA)_HEAD_START__-->.*?<!--__FPC_(?:HIT|GA)_HEAD_END__-->#s',
+            $hitHeadPlaceholder,
+            $html,
+            -1,
+            $hitHeadReplaced
+        );
+        if ($hitHeadReplaced === 0 && stripos($html, '</head>') !== false) {
+            $html = preg_replace('#</head>#i', $hitHeadPlaceholder . "\n</head>", $html, 1);
+        }
+
         return $html;
     }
 
@@ -430,12 +445,13 @@ class FrontController extends FrontControllerCore
 
     /**
      * Personalize a cached HTML template from Redis DB 1 for the current visitor
-     * by swapping in their valid CSRF tokens and (if cartCount > 0) their live cart badge.
+     * by swapping in their valid CSRF tokens, per-visitor hit-hook head HTML, and (if cartCount > 0) their live cart badge.
      *
      * @param string $cachedHtml
+     * @param string $fpcHitHeadHtml
      * @return string
      */
-    protected function personalizeFpcCachedHtml($cachedHtml)
+    protected function personalizeFpcCachedHtml($cachedHtml, $fpcHitHeadHtml = '')
     {
         $staticToken = (string) Tools::getToken(false);
         $token = (string) Tools::getToken(true);
@@ -443,6 +459,7 @@ class FrontController extends FrontControllerCore
         $html = strtr($cachedHtml, [
             '__FPC_STATIC_TOKEN__' => $staticToken,
             '__FPC_TOKEN__' => $token,
+            '<!--__FPC_HIT_HEAD__-->' => $fpcHitHeadHtml,
         ]);
 
         $cartCount = ($this->context->cart && $this->context->cart->id) ? (int) $this->context->cart->nbProducts() : 0;
@@ -574,10 +591,14 @@ class FrontController extends FrontControllerCore
                         if ($hitModulesRaw === false || $hitModulesRaw === null) {
                             $hitModulesRaw = '';
                         }
+                        $fpcHitHeadHtml = '';
                         foreach (array_filter(array_map('trim', explode(',', (string) $hitModulesRaw))) as $hitModName) {
                             $hitMod = Module::getInstanceByName($hitModName);
                             if ($hitMod && $hitMod->active && method_exists($hitMod, 'hookDisplayHeader')) {
-                                $hitMod->hookDisplayHeader([]);
+                                $hookOut = $hitMod->hookDisplayHeader([]);
+                                if (is_string($hookOut) && trim($hookOut) !== '' && strpos($cachedHtml, trim($hookOut)) === false) {
+                                    $fpcHitHeadHtml .= $hookOut;
+                                }
                             }
                         }
                         $this->context->cookie->write();
@@ -631,7 +652,7 @@ class FrontController extends FrontControllerCore
                                 }
                             }
                         }
-                        $personalizedHtml = $this->personalizeFpcCachedHtml($cachedHtml);
+                        $personalizedHtml = $this->personalizeFpcCachedHtml($cachedHtml, $fpcHitHeadHtml);
                         if (!headers_sent()) {
                             header('X-Page-Cache: ' . $modeHeader);
                             header('Content-Type: text/html; charset=utf-8');
